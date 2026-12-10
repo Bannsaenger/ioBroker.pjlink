@@ -2,19 +2,33 @@
  *
  *      iobroker pjlink Adapter
  *
- *      Copyright (c) 2022-2025, Bannsaenger <bannsaenger@gmx.de>
+ *      Copyright (c) 2022-2026, Bannsaenger <bannsaenger@gmx.de>
  *
  *      MIT License
  *
  */
 
 const utils = require('@iobroker/adapter-core');
-const pjlink = require('./lib/pjlinkv2.js');
-// const pjlink2 = require('./lib/pjlinkv2.js');
+const net = require('node:net');
+const crypto = require('node:crypto');
+// create a random hex string auf the given size. E.g. size=4 will create a random hex string with 4 characters
+const genRanHex = size => [...Array(size)].map(() => Math.floor(Math.random() * 16).toString(16)).join('');
 
 // possible query types
 const queries = ['POWR', 'INPT', 'CLSS', 'AVMT', 'ERST', 'LAMP', 'INST', 'NAME', 'INF1', 'INF2', 'INFO'];
 
+/**
+ * connectionState:
+ * NEW:                 When no connection attempt was made till now
+ * CONNECTING:          When the connection attempt is running
+ * CONNECTED:           When everytiung runs fine. Also when no authentication is needed, then the connection is established without any further doing
+ * AUTH1:               When the old authentication is supported
+ * AUTH2:               When we have to use the new authentication process
+ * READY:               After all authentication is done and we can send data
+ * CLOSED:              When something closed the client or inactivity timeout was reached
+ * FAILED:              When a connection attempt failed
+ * RECONNECT_WAITING:   When the connection has failed and the reconnect time is running
+ */
 /**
  * Projector status constants
  * Four possible power states:
@@ -23,6 +37,16 @@ const queries = ['POWR', 'INPT', 'CLSS', 'AVMT', 'ERST', 'LAMP', 'INST', 'NAME',
  * 2 /	pjlink.POWER.COOLING_DOWN
  * 3 /	pjlink.POWER.WARMING_UP
  */
+const ERRORS = {
+    OK: null,
+    ERR1: 'Undefined command',
+    ERR2: 'Out of parameter',
+    ERR3: 'Unavailable time',
+    ERR4: 'Projector/Display failure',
+    ERRA: 'Authorization failed',
+    ERRM: 'Command reply mismatch',
+    ERRD: 'Not connected',
+};
 
 class Pjlink extends utils.Adapter {
     /**
@@ -41,7 +65,12 @@ class Pjlink extends utils.Adapter {
 
         // prepare global instance variables
         this.projector = {};
-        this.connectedState = false; // true if connection to projector is established, will be reset on connection errors
+        this.connectionState = 'NEW'; // connection state of the projector, see connectionState above
+        this.projectorRandom4 = ''; // the actual random 4 bytes from the projector, used for authentication
+        this.projectorRandom16 = ''; // the actual random 16 bytes from the projector, used for authentication
+        this.controllerRandom16 = genRanHex(32); // the random 16 bytes from the controller, used for authentication (these are 32 characters ;-(()
+        this.cmdWaiting = ''; // the command which is waiting for an answer, so no new command can be sent and when the answer arives we know which command was sent
+        this.teleBuf = []; // buffer for the data to send to the projector, so we can add some commands and let them be processed one after another
         this.poweredOn = false; // true if the power state is 1 (Power ON), used for status queries for which power must be ON
         this.firstRunDone = false; // true if the first run (query status on adapter startup) is done
         this.firstRunPowered = false; // true if the first run (query status on adapter startup with power = ON) is done
@@ -57,8 +86,10 @@ class Pjlink extends utils.Adapter {
         this.actStatusQryForInfo = 0; // actual number of skipped status queries
         this.unavailableTime = false; // true if the projector send the error "unavailable time" for the first time
         this.timers = {}; // a place to store timers
-        this.timers.reconnectDelay = undefined;
+        this.timers.connectTimer = undefined;
+        this.timers.reconnectTimer = undefined;
         this.timers.statusDelay = undefined;
+        this.connection = undefined; // connection to the projector
     }
 
     /**
@@ -66,7 +97,6 @@ class Pjlink extends utils.Adapter {
      */
     async onReady() {
         try {
-            //const self = this;
             // Reset the connection indicator during startup
             this.setState('info.connection', false, true);
 
@@ -74,35 +104,538 @@ class Pjlink extends utils.Adapter {
 
             await this.buildStatusQueryInfo();
 
-            this.conOptions = {
-                host: this.config.host || '127.0.0.1',
-                port: this.config.port || 4352,
-                password: this.config.password || null,
-                timeout: this.config.socketTimeout || 800,
-                logger: this.log,
-            };
-
             // In order to get state updates, you need to subscribe to them. The following line adds a subscription for our variable we have created above.
             this.subscribeStates('power');
             this.subscribeStates('input');
             this.subscribeStates('setMute');
 
             this.log.info(
-                `PJLink connecting to host: ${this.conOptions.host}:${this.conOptions.port} (timeout: ${this.conOptions.timeout} ms), ${this.conOptions.password ? 'with password set' : 'with security disabled'}`,
+                `PJLink connecting to host: ${this.config.host}:${this.config.port} (connect timeout: ${this.config.connectTimeout} ms) (socket timeout: ${this.config.socketTimeout} ms)`,
             );
 
-            this.log.warn(`password: ${this.conOptions.password}`);
-            // instantiate connection object for the projector
-            this.projector = new pjlink(this.conOptions);
-            // this.projector2 = new pjlink2(this.conOptions);
-
             // try to communicate to the projector
-            this.reconnectProjector();
+            this.connectProjector();
         } catch (err) {
             this.errorHandler(err, 'onReady');
         }
     }
 
+    /**********************************************************************************************
+     * Methods for connection handling
+     **********************************************************************************************/
+    /* #region connection handling */
+    /**
+     * Called to reconnect to the projector
+     */
+    connectProjector() {
+        try {
+            this.log.info(`PJLink trying to (re)connect to projector`);
+            // Reset the connection indicator during reconnect
+            this.setState('info.connection', false, true);
+            this.cmdWaiting = '';
+            this.connectionState = 'CONNECTING';
+            this.connection = net.connect(
+                { port: this.config.port, host: this.config.host },
+                this.onClientConnect.bind(this),
+            );
+
+            //callbacks
+            this.dataCB = this.onClientData.bind(this);
+            this.errorCB = this.onClientError.bind(this);
+            this.closeCB = this.onClientClose.bind(this);
+            this.timeoutCB = this.onClientInactivityTimeout.bind(this);
+
+            this.connection.on('data', this.dataCB);
+            this.connection.on('error', this.errorCB);
+            this.connection.on('close', this.closeCB);
+            this.connection.on('timeout', this.timeoutCB);
+            this.connection.setTimeout(this.config.socketTimeout); // the inactivity timeout for the socket, after this time the socket must be closed and reconnected
+            this.connection.setNoDelay(true);
+
+            // set the connection timeout, but only if not running
+            this.clearTimeout(this.timers.connectTimer);
+            this.timers.connectTimer = this.setTimeout(this.onClientTimeout.bind(this), this.config.connectTimeout);
+            // and set the reconnect delay in advance, but only if not running
+            this.clearTimeout(this.timers.reconnectTimer);
+            this.timers.reconnectTimer = this.setTimeout(this.connectProjector.bind(this), this.config.reconnectDelay);
+        } catch (err) {
+            this.errorHandler(err, 'reconnectProjector');
+        }
+    }
+    /* #endregion */
+
+    /**********************************************************************************************
+     * Methods related to TCP Client handling
+     **********************************************************************************************/
+    /* #region Client handling */
+    // #################################### NET ####################################
+    /**
+     * is called when client has data to send to the projector.
+     * Data is held in this.teleBuf. So clientSendData is called until the buffer is empty
+     */
+    clientSendData() {
+        try {
+            if (this.cmdWaiting !== '') {
+                return; // if a command is waiting for an answer, we cannot send new data
+            }
+            if (this.teleBuf.length === 0) {
+                return; // nothing to send
+            }
+            const data = this.teleBuf.shift(); // send the first command in the buffer
+            this.cmdWaiting = data; // remember the sent command
+            this.log.debug(`Projector: with ${this.config.host} send data: <${data.toString().replace(/\r/g, '')}>`);
+            this.connection.write(data);
+        } catch (err) {
+            this.errorHandler(err, 'onClientConnect');
+        }
+    }
+
+    /**
+     * is called when client has connected
+     */
+    onClientConnect() {
+        try {
+            clearTimeout(this.timers.connectTimer);
+            clearTimeout(this.timers.reconnectTimer);
+            this.connectionState = 'CONNECTED';
+            this.log.debug(`Projector: with ${this.config.host} connected`);
+            // now try to authenticate
+        } catch (err) {
+            this.errorHandler(err, 'onClientConnect');
+        }
+    }
+
+    /**
+     * is called when the client connection runs into a timeout on connection attempt
+     */
+    onClientTimeout() {
+        try {
+            clearTimeout(this.timers.connectTimer);
+            this.log.debug(`Projector: with ${this.config.host} connection has timed out`);
+            this.connectionState = 'CLOSED';
+            this.connection?.destroy();
+            this.connection = undefined;
+            this.teleBuf = []; // clear the buffer, because the connection is closed and we cannot send any more data
+            // Reset the connection indicator
+            this.setState('info.connection', false, true);
+        } catch (err) {
+            this.errorHandler(err, 'onClientTimeout');
+        }
+    }
+
+    /**
+     * is called when the client connection runs into a timeout on inactivity, so no data was sent or received for the specified time
+     */
+    onClientInactivityTimeout() {
+        try {
+            clearTimeout(this.timers.connectTimer);
+            this.log.debug(
+                `Projector: with ${this.config.host} connection has timed out on inactivity. Closing connection`,
+            );
+            this.connectionState = 'CLOSED';
+            this.connection?.destroy();
+            this.connection = undefined;
+            this.teleBuf = []; // clear the buffer, because the connection is closed and we cannot send any more data
+            // set the reconnect delay
+            clearTimeout(this.timers.reconnectTimer);
+            this.timers.reconnectTimer = this.setTimeout(this.connectProjector.bind(this), this.config.reconnectDelay);
+            // Reset the connection indicator
+            this.setState('info.connection', false, true);
+        } catch (err) {
+            this.errorHandler(err, 'onClientInactivityTimeout');
+        }
+    }
+
+    /**
+     * is called when specified client connection has an error
+     *
+     * @param {Error} err the error occured
+     }
+     */
+    onClientError(err) {
+        try {
+            clearTimeout(this.timers.connectTimer);
+            this.log.info(`Projector: with ${this.config.host} has an error: ${err.toString()}`);
+            this.connectionState = 'FAILED';
+            this.connection?.destroy();
+            this.connection = undefined;
+            this.teleBuf = []; // clear the buffer, because the connection is closed and we cannot send any more data
+            // Reset the connection indicator
+            this.setState('info.connection', false, true);
+            // and set the reconnect delay in advance, but only if not running
+            this.clearTimeout(this.timers.reconnectTimer);
+            this.timers.reconnectTimer = this.setTimeout(this.connectProjector.bind(this), this.config.reconnectDelay);
+        } catch (err) {
+            this.errorHandler(err, 'onClientError');
+        }
+    }
+
+    /**
+     * is called when specified client connection is closed
+     */
+    onClientClose() {
+        try {
+            clearTimeout(this.timers.connectTimer);
+            this.log.info(`TCP Client: to ${this.config.host} is closed`);
+            this.connectionState = 'CLOSED';
+            this.connection?.destroy();
+            this.connection = undefined;
+            this.teleBuf = []; // clear the buffer, because the connection is closed and we cannot send any more data
+            // Reset the connection indicator
+            this.setState('info.connection', false, true);
+            // and set the reconnect delay in advance, but only if not running
+            this.clearTimeout(this.timers.reconnectTimer);
+            this.timers.reconnectTimer = this.setTimeout(this.connectProjector.bind(this), this.config.reconnectDelay);
+        } catch (err) {
+            this.errorHandler(err, 'onClientClose');
+        }
+    }
+
+    /**
+     * called if client is ready to send new data
+     */
+    onClientContinue() {
+        try {
+            this.log.debug(`TCP Client: to ${this.config.host} stream can continue`);
+        } catch (err) {
+            this.errorHandler(err, 'onClientContinue');
+        }
+    }
+
+    /**
+     * called if client receives data
+     *
+     * @param {Buffer} dataBuf the data received
+     */
+    async onClientData(dataBuf) {
+        try {
+            let data;
+            let fullMatch;
+            let authRequired;
+            let additionalData;
+
+            if (typeof dataBuf === 'object' && dataBuf.toString) {
+                data = dataBuf.toString();
+            }
+            data = data.trim(); // cut off trailing CR
+            if (data.length === 0) {
+                return;
+            }
+            this.log.debug(`TCP Client: to ${this.config.host} got data <${data.toString().replace(/\r/g, '')}>`);
+
+            // *************************************************************************
+            // check whether it is an authentication command or a normal command answer
+            fullMatch = data.match(/^PJLINK (0|1|2)\s?(.*)\r?/); // zerlegen in die einzelnen Bestandteile: z.B. PJLINK 1 87627362736
+            if (fullMatch) {
+                authRequired = fullMatch[1] || '0';
+                additionalData = fullMatch[2] || '';
+                this.cmdWaiting = ''; // reset the waiing in authentication process
+            } else {
+                this.log.silly(`no AUTH data received, so we can process the answer of the projector`);
+            }
+            if (authRequired === '0') {
+                this.log.info(`TCP Client: to ${this.config.host} got PJLINK 0, no authentication required`);
+                this.connectionState = 'READY';
+                this.teleBuf.push(`%1POWR ?\r`); // add the authentication command to the buffer
+                // Set the connection indicator during startup
+                this.setState('info.connection', true, true);
+            } else if (authRequired === '1') {
+                this.log.info(`TCP Client: to ${this.config.host} got PJLINK 1, authentication required`);
+                this.projectorRandom4 = additionalData; // remember the random 4 bytes from the projector for authentication stage 2
+                if (this.config.class === 1) {
+                    this.teleBuf.push(`${this.calcClass1Digest()}%1POWR ?\r`); // add the authentication command to the buffer
+                    this.connectionState = 'AUTH1';
+                } else if (this.config.class === 2) {
+                    this.teleBuf.push(`PJLINK 2\r`); // check higher security level
+                }
+            } else if (authRequired === '2') {
+                this.log.info(`TCP Client: to ${this.config.host} got PJLINK 2, extended authentication required`);
+                this.connectionState = 'AUTH2';
+                this.projectorRandom16 = additionalData.slice(0, 32); // remember the random 16 bytes from the projector for authentication stage 2 (remember these are 32 characters)
+                this.teleBuf.push(`${this.controllerRandom16}${this.calcClass2Digest()}%1POWR ?\r`); // add the authentication command to the buffer
+                this.log.debug(
+                    `PJLink: calculated hash: ${this.calcClass2Digest()} from projectorRandom16: ${this.projectorRandom16} controllerRandom: ${this.controllerRandom16} and password`,
+                );
+            }
+
+            // *************************************************************************
+            // check whether it is an normal command answer
+            fullMatch = data.match(/^(%)(\d)([A-Z0-9]{4})=(.*)\r?/); // zerlegen ind die einzelnen Blöcke: z.B. % 1 POWR 0
+            if (fullMatch && fullMatch[1] === '%') {
+                // found real command or query answer, so we can process it
+                const recClass = fullMatch[2] || '1';
+                const recCmd = fullMatch[3] || '';
+                const recData = fullMatch[4] || '';
+
+                // first check whether it is an error answer
+                if (recData === 'ERRA' && (this.connectionState === 'AUTH1' || this.connectionState === 'AUTH2')) {
+                    this.log.error(
+                        `Projector: with ${this.config.host} got error answer: ${ERRORS.ERRA}, could not authenticate, terminating instance`,
+                    );
+                    this.setState('info.connection', false, true);
+                    this.terminate();
+                }
+                // finally we are connected, no matter what error answer we got, so set the connection state to READY
+                this.setState('info.connection', true, true);
+                this.connectionState = 'READY';
+
+                // parse the errors
+                /*  OK: null,
+                    ERR1: 'Undefined command',
+                    ERR2: 'Out of parameter',
+                    ERR3: 'Unavailable time',
+                    ERR4: 'Projector/Display failure',
+                    ERRA: 'Authorization failed',
+                    ERRM: 'Command reply mismatch',
+                    ERRD: 'Not connected',
+                */
+                // the data should now contain an error if it is there
+                if (Object.prototype.hasOwnProperty.call(ERRORS, recData)) {
+                    switch (recData) {
+                        case 'OK': // everything is fine
+                            break;
+
+                        case 'ERR3': // Unavailable time
+                            if (!this.unavailableTime) {
+                                this.unavailableTime = true;
+                                this.log.warn(
+                                    `onClientData (command: ${recCmd}), Projector is actualy unavailable. This is only logged once`,
+                                );
+                            }
+                            break;
+
+                        case 'ERR1': // Undefined command
+                        case 'ERR2': // Out of parameter
+                        case 'ERRA': // Authorization failed
+                        case 'ERRM': // Command reply mismatch
+                        case 'ERRD': // Not connected
+                            this.unavailableTime = false;
+                            this.log.error(
+                                `onClientData (command: ${recCmd}), Projector send error: ${ERRORS[recData]}`,
+                            );
+                            break;
+
+                        case 'ERR4': // Projector/Display failure
+                        default:
+                            this.unavailableTime = true;
+                            this.errorHandler('Projector/Display failure', `onClientData (command: ${recCmd})`);
+                            // reset connection state
+                            this.setState('info.connection', false, true);
+                            // stop/restart timers
+                            this.clearInterval(this.timers.statusDelay);
+                            if (!this.timers.reconnectTimer) {
+                                // Start reconnection only once
+                                this.timers.reconnectTimer = this.setTimeout(
+                                    this.connectProjector.bind(this),
+                                    this.config.reconnectDelay,
+                                );
+                            }
+                    }
+                } else {
+                    // no error, so we can process the answer
+                    this.log.debug(
+                        `onClientData got answer from command: '${recCmd}', class: '${recClass}', value '${JSON.stringify(recData)}'`,
+                    );
+                    // reset unavailable time
+                    this.unavailableTime = false;
+
+                    // only if the reconnect timer is not cleared, this means, that the connection has been freshley established
+                    if (this.timers.reconnectTimer) {
+                        this.log.info(`PJLink established connection to the projector`);
+
+                        // get the status info on startup
+                        this.doStatusQuery('startup');
+
+                        // clear the reconnect mechanism
+                        this.clearInterval(this.timers.reconnectTimer);
+                        this.timers.reconnectTimer = undefined;
+
+                        // start timer for status and information update
+                        this.timers.statusDelay = this.setInterval(
+                            this.getProjectorStatus.bind(this),
+                            this.config.statusDelay,
+                        );
+
+                        // set connection state
+                        this.setState('info.connection', true, true);
+                    }
+
+                    // now parse the return values
+                    /*let fan = 0;
+                    let lamp = 0;
+                    let temperature = 0;
+                    let cover = 0;
+                    let filter = 0;
+                    let other = 0;*/
+                    switch (recCmd) {
+                        case 'ERROR':
+                            // only for error handling in callback.
+                            break;
+
+                        case 'POWR': // GETPOWERSTATE
+                            this.setState('powerStatus', parseInt(recData), true);
+                            if (recData === '1') {
+                                this.poweredOn = true;
+                                if (this.skippedShortCycles != -1) {
+                                    this.skippedShortCycles = this.config.skippedCyclesAfterPowerOn;
+                                }
+                            } else {
+                                this.poweredOn = false;
+                                this.skippedShortCycles = 0; // reset expired
+                            }
+                            break;
+
+                        case 'INPT': // GETINPUT
+                            this.setState('input', parseInt(recData), true);
+                            break;
+
+                        case 'AVMT': // GETMUTE
+                            if (typeof recData === 'string' && recData.length > 1) {
+                                let c = recData.substring(0, 1);
+                                let v = recData.substring(1, 2) == '1';
+                                let vid = c == '1' || c == '3' ? v : false;
+                                let aud = c == '2' || c == '3' ? v : false;
+
+                                this.setState('videoMuteStatus', vid, true);
+                                this.setState('audioMuteStatus', aud, true);
+                                this.setState('setMute', parseInt(recData), true); // new extended mute status
+                            }
+                            break;
+                        /*
+                        case 'GETERRORS':
+                            if (recData) {
+                                fan = recData.fan === 'warning' ? 1 : recData.fan === 'error' ? 3 : 0;
+                                lamp = recData.lamp === 'warning' ? 1 : recData.lamp === 'error' ? 3 : 0;
+                                temperature = recData.temperature === 'warning' ? 1 : recData.temperature === 'error' ? 3 : 0;
+                                cover = recData.cover === 'warning' ? 1 : recData.cover === 'error' ? 3 : 0;
+                                filter = recData.filter === 'warning' ? 1 : recData.filter === 'error' ? 3 : 0;
+                                other = recData.other === 'warning' ? 1 : recData.other === 'error' ? 3 : 0;
+                            }
+                            this.setState('deviceInfo.fanErrorStatus', fan, true);
+                            this.setState('deviceInfo.lampErrorStatus', lamp, true);
+                            this.setState('deviceInfo.temperatureErrorStatus', temperature, true);
+                            this.setState('deviceInfo.coverOpenStatus', cover, true);
+                            this.setState('deviceInfo.filterErrorStatus', filter, true);
+                            this.setState('deviceInfo.otherErrorStatus', other, true);
+                            break;
+
+                        case 'GETLAMPS':
+                            this.setState(
+                                'deviceInfo.lamps.lamp1Status',
+                                parseInt(state[0].on === false ? '0' : '1'),
+                                true,
+                            );
+                            this.setState('deviceInfo.lamps.lamp1Hours', parseInt(state[0].hours), true);
+
+                            for (let lamps = 1; lamps < state.length; lamps++) {
+                                const index = lamps + 1;
+                                await this.extendObject(`deviceInfo.lamps.lamp${index}Status`, {
+                                    type: 'state',
+                                    common: {
+                                        role: 'info.status',
+                                        name: {
+                                            en: `Status of lamp ${index}`,
+                                            de: `Status der Lampe ${index}`,
+                                            ru: `Статус лампы ${index}`,
+                                            pt: `Estado da lâmpada ${index}`,
+                                            nl: `Status van lamp ${index}`,
+                                            fr: `État du feu ${index}`,
+                                            it: `Stato della lampada ${index}`,
+                                            es: `Estado de la lámpara ${index}`,
+                                            pl: `Status lampy ${index}`,
+                                            uk: `Статус лампи ${index}`,
+                                            'zh-cn': `口粮${index}`,
+                                        },
+                                        type: 'number',
+                                        states: {
+                                            0: 'Off',
+                                            1: 'On',
+                                        },
+                                        read: true,
+                                        write: false,
+                                        def: 0,
+                                    },
+                                    native: {},
+                                });
+                                await this.extendObject(`deviceInfo.lamps.lamp${index}Hours`, {
+                                    _id: 'deviceInfo.lamps.lamp1Hours',
+                                    type: 'state',
+                                    common: {
+                                        role: 'value',
+                                        name: {
+                                            en: `Lighting time of lamp ${index}`,
+                                            de: `Leuchtdauer der Lampe ${index}`,
+                                            ru: `Время освещения лампы ${index}`,
+                                            pt: `Tempo de iluminação da lâmpada ${index}`,
+                                            nl: `Verlichtingstijd van lamp ${index}`,
+                                            fr: `Temps d'éclairage de la lampe ${index}`,
+                                            it: `Tempo di illuminazione della lampada ${index}`,
+                                            es: `Tiempo de iluminación de la lámpara ${index}`,
+                                            pl: `Czas świetlny lampy ${index}`,
+                                            uk: `Час освітлення лампи ${index}`,
+                                            'zh-cn': `A. 灯${index}`,
+                                        },
+                                        type: 'number',
+                                        min: 0,
+                                        max: 99999,
+                                        read: true,
+                                        write: false,
+                                        def: 0,
+                                    },
+                                    native: {},
+                                });
+                                this.setState(
+                                    `deviceInfo.lamps.lamp${index}Status`,
+                                    parseInt(state[lamps].on === false ? '0' : '1'),
+                                    true,
+                                );
+                                this.setState(`deviceInfo.lamps.lamp${index}Hours`, parseInt(state[lamps].hours), true);
+                            }
+                            break;
+
+                        case 'GETINPUTS':
+                            this.setState('deviceInfo.inputsAvailable', JSON.stringify(state), true);
+                            break;
+
+                        case 'GETNAME':
+                            this.setState('deviceInfo.projectorName', JSON.stringify(state), true);
+                            break;
+
+                        case 'GETMANUFACTURER':
+                            this.setState('deviceInfo.projectorManufacturer', JSON.stringify(state), true);
+                            break;
+
+                        case 'GETMODEL':
+                            this.setState('deviceInfo.productName', JSON.stringify(state), true);
+                            break;
+
+                        case 'GETINFO':
+                            this.setState('deviceInfo.otherInfo', JSON.stringify(state), true);
+                            break;
+
+                        case 'GETCLASS':
+                            this.setState('deviceInfo.class', parseInt(state), true);
+                            break;
+
+                        default:
+                            this.log.info(`PJLink unsupported command '${command}'`);
+
+                        */
+                    }
+                }
+            }
+            this.cmdWaiting = '';
+            this.clientSendData(); // try to send the next command in the buffer
+        } catch (err) {
+            this.errorHandler(err, 'onClientData');
+        }
+    }
+    /* #endregion */
+
+    /**********************************************************************************************
+     * Methods related to projector queries
+     **********************************************************************************************/
+    /* #region projector queries */
     /**
      * Called to build the status query array
      */
@@ -147,27 +680,6 @@ class Pjlink extends utils.Adapter {
     }
 
     /**
-     * Called to reconnect to the projector
-     */
-    reconnectProjector() {
-        try {
-            this.log.info(`PJLink trying to (re)connect to projector`);
-            // only the getPowerState for now
-            this.projector.connect();
-            //this.projector.getPowerState(this.pjlinkAnswerHandler.bind(this, 'GETPOWERSTATE'));
-            // and set the reconnect delay in advance, but only if not running
-            if (!this.timers.reconnectDelay) {
-                this.timers.reconnectDelay = this.setInterval(
-                    this.reconnectProjector.bind(this),
-                    this.config.reconnectDelay,
-                );
-            }
-        } catch (err) {
-            this.errorHandler(err, 'reconnectProjector');
-        }
-    }
-
-    /**
      * check which status query has to be done
      *
      * @param {string} interval 'startup', 'short' or 'long'
@@ -206,6 +718,7 @@ class Pjlink extends utils.Adapter {
                     this.doQuery(this.statusQueryInfo.longPowered);
                 }
             }
+            this.clientSendData(); // try to send the next command in the buffer
         } catch (err) {
             this.errorHandler(err, 'doStatusQuery');
         }
@@ -222,7 +735,7 @@ class Pjlink extends utils.Adapter {
                 // ['POWR', 'INPT', 'CLSS', 'AVMT', 'ERST', 'LAMP', 'INST', 'NAME', 'INF1', 'INF2', 'INFO']
                 switch (code) {
                     case 'POWR':
-                        //this.projector.getPowerState(this.pjlinkAnswerHandler.bind(this, 'GETPOWERSTATE'));
+                        this.teleBuf.push(`%1POWR ?\r`);
                         break;
 
                     case 'INPT':
@@ -343,7 +856,12 @@ class Pjlink extends utils.Adapter {
             this.errorHandler(err, 'setMute');
         }
     }
+    /* #endregion */
 
+    /**********************************************************************************************
+     * Methods related to telegram handling
+     **********************************************************************************************/
+    /* #region Telegram handling */
     /**
      * Called as answer function from pjlink functions
      *
@@ -386,10 +904,10 @@ class Pjlink extends utils.Adapter {
                         this.setState('info.connection', false, true);
                         // stop/restart timers
                         clearInterval(this.timers.statusDelay);
-                        if (!this.timers.reconnectDelay) {
+                        if (!this.timers.reconnectTimer) {
                             // Start reconnection only once
-                            this.timers.reconnectDelay = this.setInterval(
-                                this.reconnectProjector.bind(this),
+                            this.timers.reconnectTimer = this.setTimeout(
+                                this.connectProjector.bind(this),
                                 this.config.reconnectDelay,
                             );
                         }
@@ -405,15 +923,15 @@ class Pjlink extends utils.Adapter {
                 this.unavailableTime = false;
 
                 // only if the reconnect timer is not cleared, this means, that the connection has been freshley established
-                if (this.timers.reconnectDelay) {
+                if (this.timers.reconnectTimer) {
                     this.log.info(`PJLink established connection to the projector`);
 
                     // get the status info on startup
                     this.doStatusQuery('startup');
 
                     // clear the reconnect mechanism
-                    this.clearInterval(this.timers.reconnectDelay);
-                    this.timers.reconnectDelay = undefined;
+                    this.clearInterval(this.timers.reconnectTimer);
+                    this.timers.reconnectTimer = undefined;
 
                     // start timer for status and information update
                     this.timers.statusDelay = this.setInterval(
@@ -583,41 +1101,12 @@ class Pjlink extends utils.Adapter {
             this.errorHandler(err, 'pjlinkAnswerHandler');
         }
     }
+    /* #endregion */
 
-    /**
-     * Called on error situations and from catch blocks
-     *
-     * @param {any} err the error occured
-     * @param {string} module module name in which the error occured
-     */
-    errorHandler(err, module = '') {
-        this.log.error(`PJLink error in method: [${module}] error: ${err.message}, stack: ${err.stack}`);
-    }
-
-    /**
-     * Is called when adapter shuts down - callback has to be called under any circumstances!
-     *
-     * @param {() => void} callback the callback which must be called under any circumstances
-     */
-    onUnload(callback) {
-        try {
-            // End the PJLink connection
-            //this.projector.disconnect();
-
-            // Here you must clear all timeouts or intervals that may still be active
-            clearInterval(this.timers.statusDelay);
-            clearInterval(this.timers.reconnectDelay);
-
-            // Reset the connection indicator
-            this.setState('info.connection', false, true);
-
-            callback();
-            // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        } catch (e) {
-            callback();
-        }
-    }
-
+    /**********************************************************************************************
+     * Methods related to instance events
+     **********************************************************************************************/
+    /* #region Instance events */
     /**
      * Is called if a subscribed state changes
      *
@@ -730,6 +1219,82 @@ class Pjlink extends utils.Adapter {
             }
         }
     }
+
+    /**
+     * Called on error situations and from catch blocks
+     *
+     * @param {any} err the error occured
+     * @param {string} module module name in which the error occured
+     */
+    errorHandler(err, module = '') {
+        this.log.error(`PJLink error in method: [${module}] error: ${err.message}, stack: ${err.stack}`);
+    }
+
+    /**
+     * Is called when adapter shuts down - callback has to be called under any circumstances!
+     *
+     * @param {() => void} callback the callback which must be called under any circumstances
+     */
+    onUnload(callback) {
+        try {
+            // End the PJLink connection
+            //this.projector.disconnect();
+
+            // Here you must clear all timeouts or intervals that may still be active
+            clearInterval(this.timers.statusDelay);
+            clearInterval(this.timers.reconnectDelay);
+
+            // Reset the connection indicator
+            this.setState('info.connection', false, true);
+
+            callback();
+            // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        } catch (e) {
+            callback();
+        }
+    }
+    /* #endregion */
+
+    /**********************************************************************************************
+     * Other methods
+     **********************************************************************************************/
+    /* #region Other methods */
+    /**
+     * Calculate the digest for the Class 1 authentication process
+     *
+     * @returns {string} the calculated digest
+     */
+    calcClass1Digest() {
+        var md5 = crypto.createHash('md5');
+        md5.setEncoding('hex');
+        md5.write(this.projectorRandom4);
+        md5.end(this.config.password);
+        return md5.read();
+    }
+    /**
+     * Calculate the digest for the Class 2 authentication process
+     *
+     * @returns {string} the calculated digest
+     */
+    calcClass2Digest() {
+        let xorValue = this.xor(this.projectorRandom16, this.controllerRandom16);
+        return crypto.createHash('sha256').update(`${xorValue}${this.config.password}`).digest('hex');
+    }
+    /**
+     * Calculate xor value of 2 strings in hex format. Used for Class 2 authentication process
+     *
+     * @param {string} hex1 first string in hex format to xor with
+     * @param {string} hex2 second string in hex format
+     * @returns {string} the calculated digest
+     */
+    xor(hex1, hex2) {
+        const buf1 = Buffer.from(hex1, 'hex');
+        const buf2 = Buffer.from(hex2, 'hex');
+        const bufResult = buf1.map((b, i) => b ^ buf2[i]);
+        // @ts-expect-error the fuction exists in real life, but the typescript definition is missing. So we ignore the error here
+        return bufResult.toString('hex'); // return as hex string
+    }
+    /* #endregion */
 }
 
 if (require.main !== module) {

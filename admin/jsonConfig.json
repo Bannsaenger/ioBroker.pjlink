@@ -61,14 +61,26 @@
                     "lg": 6,
                     "xl": 6,
                     "label": "lblClass",
-                    "help": "hlpClass",
-                    "disabled": "true"
+                    "help": "hlpClass"
                 },
-                "socketTimeout": {
+                "connectTimeout": {
                     "type": "number",
                     "min": 0,
                     "max": 10000,
                     "step": 10,
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 6,
+                    "lg": 6,
+                    "xl": 6,
+                    "label": "lblConnectTimeout",
+                    "help": "hlpConnectTimeout"
+                },
+                "socketTimeout": {
+                    "type": "number",
+                    "min": 0,
+                    "max": 100000,
+                    "step": 100,
                     "xs": 12,
                     "sm": 12,
                     "md": 6,
@@ -134,54 +146,6 @@
                     "label": "lblSkippedCyclesAfterPowerOn",
                     "help": "hlpSkippedCyclesAfterPowerOn",
                     "newLine": true
-                },
-                "_divider01": {
-                    "type": "divider"
-                },
-                "connectionCheckMethod": {
-                    "type": "select",
-                    "options": [
-                        { "label": "lblOff", "value": 0 },
-                        { "label": "lblTcpPing", "value": 1 }
-                    ],
-                    "xs": 12,
-                    "sm": 12,
-                    "md": 6,
-                    "lg": 6,
-                    "xl": 6,
-                    "label": "lblConnectionCheckMethod"
-                },
-                "tcpPingPort": {
-                    "type": "number",
-                    "disabled": "data.connectionCheckMethod < 1",
-                    "min": 1,
-                    "max": 65565,
-                    "xs": 12,
-                    "sm": 6,
-                    "md": 6,
-                    "lg": 3,
-                    "xl": 3,
-                    "label": "lblTcpPort",
-                    "help": "hlpTcpPort",
-                    "onChange": {
-                        "alsoDependsOn": ["port"],
-                        "calculateFunc": "data.port",
-                        "ignoreOwnChanges": true
-                    }
-                },
-                "checkTimeout": {
-                    "type": "number",
-                    "disabled": "data.connectionCheckMethod < 1",
-                    "min": 0,
-                    "max": 10000,
-                    "step": 100,
-                    "xs": 12,
-                    "sm": 6,
-                    "md": 6,
-                    "lg": 3,
-                    "xl": 3,
-                    "label": "lblCheckTimeout",
-                    "help": "hlpCheckTimeout"
                 }
             }
         },
