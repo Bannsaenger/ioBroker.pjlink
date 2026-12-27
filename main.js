@@ -185,6 +185,7 @@ class Pjlink extends utils.Adapter {
             this.cmdWaiting = data; // remember the sent command
             this.log.debug(`Projector: with ${this.config.host} send data: <${data.toString().replace(/\r/g, '')}>`);
             this.connection.write(data);
+            this.connection.setTimeout(this.config.socketTimeout); // the time for the answer
         } catch (err) {
             this.errorHandler(err, 'onClientConnect');
         }
@@ -281,6 +282,7 @@ class Pjlink extends utils.Adapter {
             this.connection?.destroy();
             this.connection = undefined;
             this.teleBuf = []; // clear the buffer, because the connection is closed and we cannot send any more data
+            this.skippedShortCycles = -1; // set to expired, the status timer does not count without a connection
             // Reset the connection indicator
             this.setState('info.connection', false, true);
             // and set the reconnect delay in advance, but only if not running
@@ -423,6 +425,7 @@ class Pjlink extends utils.Adapter {
                             this.setState('info.connection', false, true);
                             // stop/restart timers
                             this.clearInterval(this.timers.statusDelay);
+                            this.timers.statusDelay = undefined;
                             if (!this.timers.reconnectTimer) {
                                 // Start reconnection only once
                                 this.timers.reconnectTimer = this.setTimeout(
@@ -450,8 +453,8 @@ class Pjlink extends utils.Adapter {
                         this.clearInterval(this.timers.reconnectTimer);
                         this.timers.reconnectTimer = undefined;
 
-                        // start timer for status and information update
-                        this.timers.statusDelay = this.setInterval(
+                        // start timer for status and information update, but only if not running
+                        this.timers.statusDelay ??= this.setInterval(
                             this.getProjectorStatus.bind(this),
                             this.config.statusDelay,
                         );
@@ -625,6 +628,8 @@ class Pjlink extends utils.Adapter {
                 }
             }
             this.cmdWaiting = '';
+            // the pause until the next command is no failure, a projector closes the connection itself after 30 s
+            this.connection.setTimeout(Math.max(this.config.socketTimeout, 30000));
             this.clientSendData(); // try to send the next command in the buffer
         } catch (err) {
             this.errorHandler(err, 'onClientData');
@@ -792,6 +797,9 @@ class Pjlink extends utils.Adapter {
      */
     getProjectorStatus() {
         try {
+            if (this.connectionState !== 'READY') {
+                return; // not connected, queued queries would later be sent before the authentication
+            }
             this.doStatusQuery('short');
             // check wheter to do the long interval
             this.actStatusQryForInfo++;
