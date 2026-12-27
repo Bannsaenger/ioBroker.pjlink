@@ -91,6 +91,7 @@ the other lamps will be added dynamically.
 * (Bannsaenger) removed logging of clear text password (thanks to schreeedi)
 * (Bannsaenger) moved the pjlink.js into main.js
 * (Bannsaenger) now support Class 2 (not completed for now)
+* (a16797) fixed the reconnect after the projector was switched off (#59)
 
 ### 0.1.2 (2025-10-27)
 * (Bannsaenger) updated dependencies and issues from repository checker
